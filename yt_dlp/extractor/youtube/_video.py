@@ -3229,6 +3229,38 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
         else:
             self.report_warning(msg, only_once=True)
 
+    @staticmethod
+    def _gvs_fallback_host(url):
+        """Rewrite a googlevideo URL's host to the fallback cache node in `mn`.
+
+        YouTube advertises a primary node plus fallback(s) in the `mn` query
+        parameter, and its web player switches to the latter when the primary
+        node is unreachable (e.g. an ISP-throttled in-country GGC node). yt-dlp
+        has no such fallback, so we point the host at the fallback node, which
+        then 302-redirects to a reachable server. Controlled by the
+        `gvs_fallback` extractor-arg (enabled by default; set to 0 to disable).
+        """
+        if not url or 'googlevideo.com' not in url:
+            return url
+        nodes = (traverse_obj(parse_qs(url), ('mn', 0)) or '').split(',')
+        if len(nodes) < 2 or not nodes[-1]:
+            return url
+        return re.sub(r'^(https?://)[^/?#]+',
+                      rf'\g<1>rr1---{nodes[-1]}.googlevideo.com', url, count=1)
+
+    def _reroute_format_to_fallback_node(self, fmt):
+        changed = False
+        for key in ('url', 'fragment_base_url', 'manifest_url'):
+            rerouted = self._gvs_fallback_host(fmt.get(key))
+            if rerouted and rerouted != fmt.get(key):
+                fmt[key], changed = rerouted, True
+        if isinstance(fmt.get('fragments'), list):
+            for frag in fmt['fragments']:
+                rerouted = self._gvs_fallback_host(frag.get('url'))
+                if rerouted and rerouted != frag.get('url'):
+                    frag['url'], changed = rerouted, True
+        return changed
+
     def _extract_formats_and_subtitles(self, video_id, player_responses, player_url, live_status, duration):
         CHUNK_SIZE = 10 << 20
         ORIGINAL_LANG_VALUE = 10
@@ -3859,6 +3891,10 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                        else 'not_live' if False in (is_live, live_content)
                        else None)
         *formats, subtitles = self._extract_formats_and_subtitles(video_id, player_responses, player_url, live_status, duration)
+        if self._configuration_arg('gvs_fallback', ['1'])[0] not in ('0', 'false', 'no'):
+            rerouted = sum(self._reroute_format_to_fallback_node(f) for f in formats)
+            if rerouted:
+                self.write_debug(f'Rerouted {rerouted} googlevideo format URL(s) to the fallback node (mn)')
         if all(f.get('has_drm') for f in formats):
             # If there are no formats that definitely don't have DRM, all have DRM
             for f in formats:
